@@ -1,0 +1,19 @@
+bot_id: x1767840282673
+version: "smoke"
+cases:
+  - id: TC-smoke-001
+    scenario: Bot greets on 'hi'
+    journey: welcome
+    tags: [smoke]
+    steps:
+      - action: wait_message
+        contains: "สวัสดี"
+        assertion_mode: contains
+        timeout_s: 30
+      - action: click_quick_reply
+        label: "English"
+        timeout_s: 15
+      - action: wait_message
+        assertion_mode: contains
+        contains: ""
+        timeout_s: 30

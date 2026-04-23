@@ -23,3 +23,6 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+# Generated test plans (regenerate from bot JSON with `yellowtest generate`)
+plans/dhl.yaml
+plans/dhl-augmented.yaml
