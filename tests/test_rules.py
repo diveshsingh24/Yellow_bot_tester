@@ -132,3 +132,57 @@ def test_plan_serialises_to_yaml_cleanly(plan: TestPlan) -> None:
     rebuilt = TestPlan(**loaded)
     assert len(rebuilt.cases) == len(plan.cases)
     assert rebuilt.cases[0].id == plan.cases[0].id
+
+# =========================================================================
+# Augment path — uses a fake provider, no real API calls
+# =========================================================================
+
+
+def test_augment_adds_extra_intent_cases(
+    graph: BotGraph, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When augment=True, we get extra test cases tagged 'augmented'."""
+    from yellowtest.generate import rules
+    from yellowtest.generate.llm import augment as aug_mod
+
+    # Isolate the cache so test runs don't bleed into each other
+    class _FakeSettings:
+        def __init__(self, cache_dir: Path) -> None:
+            self.cache_dir = cache_dir
+
+    monkeypatch.setattr(aug_mod, "get_settings", lambda: _FakeSettings(tmp_path))
+
+    # Fake paraphrase function — no real LLM
+    def fake_paraphrase(intent_name: str, seeds: list[str], n: int) -> list[str]:
+        return [f"paraphrase {i} of {intent_name}" for i in range(n)]
+
+    monkeypatch.setattr(rules, "paraphrase_utterances", fake_paraphrase)
+
+    plan_plain = rules.generate_plan(graph, augment=False)
+    plan_augmented = rules.generate_plan(
+        graph, augment=True, paraphrases_per_intent=5
+    )
+
+    augmented = [c for c in plan_augmented.cases if "augmented" in c.tags]
+    assert len(augmented) > 0
+    assert len(plan_augmented.cases) > len(plan_plain.cases)
+
+    # Every augmented case should have an intent-flavoured test structure
+    for case in augmented:
+        assert case.steps, f"{case.id} has no steps"
+        assert case.steps[0].action == "send_text"
+
+
+def test_augment_failure_does_not_break_plan(
+    graph: BotGraph, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If paraphrase_utterances returns [] (API error), generation still succeeds."""
+    from yellowtest.generate import rules
+
+    monkeypatch.setattr(
+        rules, "paraphrase_utterances", lambda *a, **kw: []
+    )
+
+    plan = rules.generate_plan(graph, augment=True)
+    assert len(plan.cases) > 0
+    assert not any("augmented" in c.tags for c in plan.cases)    
