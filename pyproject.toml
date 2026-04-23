@@ -42,6 +42,7 @@ target-version = "py311"
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "yellowtest/run"]
+python_classes = "Test*Case"   # only collect classes matching this, not everything starting with "Test"
 
 [build-system]
 requires = ["hatchling"]
