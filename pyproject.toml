@@ -1,0 +1,51 @@
+[project]
+name = "yellow-bot-tester"
+version = "0.1.0"
+description = "End-to-end Playwright-based tester for Yellow.ai bots"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "playwright>=1.48",
+    "pytest>=8.3",
+    "pytest-playwright>=0.5",
+    "pytest-xdist>=3.6",
+    "pytest-rerunfailures>=14.0",
+    "pytest-html>=4.1",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.5",
+    "pyyaml>=6.0",
+    "openpyxl>=3.1",
+    "jinja2>=3.1",
+    "typer>=0.12",
+    "python-dotenv>=1.0",
+    "rich>=13.9",
+]
+
+[project.optional-dependencies]
+gemini = ["google-genai>=0.3"]
+groq = ["groq>=0.11"]
+all = ["google-genai>=0.3", "groq>=0.11"]
+
+[project.scripts]
+yellowtest = "yellowtest.cli:app"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "types-pyyaml",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "yellowtest/run"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["yellowtest"]
