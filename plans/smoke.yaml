@@ -2,9 +2,9 @@ bot_id: x1767840282673
 version: "smoke"
 cases:
   - id: TC-smoke-001
-    scenario: Bot greets on 'hi'
+    scenario: Welcome screen loads and English language can be selected
     journey: welcome
-    tags: [smoke]
+    tags: [smoke, onboarding]
     steps:
       - action: wait_message
         contains: "สวัสดี"

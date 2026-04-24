@@ -27,7 +27,7 @@ def graph() -> BotGraph:
 
 
 def test_bot_id_extracted(graph: BotGraph) -> None:
-    assert graph.bot_id == "x1770691999000"
+    assert graph.bot_id == "x1767840282673"
 
 
 def test_counts_match_expected(graph: BotGraph) -> None:
