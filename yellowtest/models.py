@@ -9,7 +9,7 @@ The parser produces BotGraph. The rules engine turns BotGraph → TestPlan.
 """
 from __future__ import annotations
 
-from typing import Literal, Union
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,16 +22,16 @@ from pydantic import BaseModel, ConfigDict, Field
 class QuickReplyOption(BaseModel):
     """A single tappable button in a quickReplies step."""
 
-    title: str                  # what the user sees on the button
-    text: str = ""              # payload sent back to bot (often empty, uses title)
-    id: str                     # internal yellow.ai id, e.g. "quick_8ce24e83b623132b"
+    title: str
+    text: str = ""
+    id: str
     aliases: list[str] = Field(default_factory=list)
 
 
 class Step(BaseModel):
     """A single bot step (one message, one quick-reply set, one input, etc)."""
 
-    model_config = ConfigDict(extra="ignore")  # ignore fields we don't model
+    model_config = ConfigDict(extra="ignore")
 
     id: str = Field(alias="_id")
     slug: str
@@ -50,16 +50,38 @@ class Step(BaseModel):
     next: str | None = None
     user_input: bool = Field(default=False, alias="userInput")
 
-    # Extracted content — populated by parser, not raw JSON
-    messages: list[str] = Field(default_factory=list)           # text payloads
+    messages: list[str] = Field(default_factory=list)
     image_url: str | None = None
     quick_replies_title: str | None = None
     quick_replies: list[QuickReplyOption] = Field(default_factory=list)
-    output_variable: str | None = None                          # e.g. "userName" or "email"
+    output_variable: str | None = None
+
+
+class Edge(BaseModel):
+    """A directional link between two nodes in a journey graph."""
+
+    from_node: str
+    trigger: str  # "default", "quick_<id>", "r<rule_id>"
+
+
+class ConditionalNode(BaseModel):
+    """An if/else node between steps (e.g. check a variable value)."""
+
+    id: str
+    rules: list[dict[str, str]] = Field(default_factory=list)
+    default_next: str | None = None
+
+
+class StepActionNode(BaseModel):
+    """A side-effect node between steps (setLanguage, API call, variable set)."""
+
+    id: str
+    action_types: list[str] = Field(default_factory=list)
+    next: str | None = None
 
 
 class Journey(BaseModel):
-    """A logical flow in the bot (Main Menu, Track Parcel, Change Language, etc)."""
+    """A logical flow in the bot."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -67,8 +89,11 @@ class Journey(BaseModel):
     slug: str
     name: str
     description: str = ""
-    start: str | None = None                   # entry node — may be a conditional or step slug
-    step_slugs: list[str] = Field(default_factory=list)   # all steps this journey contains
+    start: str | None = None
+    step_slugs: list[str] = Field(default_factory=list)
+    edges: list[Edge] = Field(default_factory=list)
+    conditional_nodes: dict[str, ConditionalNode] = Field(default_factory=dict)
+    step_action_nodes: dict[str, StepActionNode] = Field(default_factory=dict)
     is_default: bool = Field(default=False, alias="defaultJourney")
     is_fallback: bool = Field(default=False, alias="fallbackJourney")
 
@@ -84,12 +109,12 @@ class Intent(BaseModel):
 
 
 class BotGraph(BaseModel):
-    """Full typed view of a parsed bot. The spine object for everything downstream."""
+    """Full typed view of a parsed bot."""
 
     bot_id: str
     journeys: list[Journey]
-    steps: dict[str, Step] = Field(default_factory=dict)       # indexed by slug
-    steps_by_id: dict[str, Step] = Field(default_factory=dict)  # indexed by _id
+    steps: dict[str, Step] = Field(default_factory=dict)
+    steps_by_id: dict[str, Step] = Field(default_factory=dict)
     intents: list[Intent] = Field(default_factory=list)
 
     def step(self, slug: str) -> Step | None:
@@ -97,6 +122,9 @@ class BotGraph(BaseModel):
 
     def journey_by_name(self, name: str) -> Journey | None:
         return next((j for j in self.journeys if j.name == name), None)
+
+    def journey_by_id(self, journey_id: str) -> Journey | None:
+        return next((j for j in self.journeys if j.id == journey_id), None)
 
     @property
     def default_journey(self) -> Journey | None:
@@ -118,6 +146,7 @@ ActionType = Literal[
     "wait_typing_done",
     "upload_file",
     "screenshot",
+    "reset_conversation",
 ]
 
 AssertionMode = Literal["exact", "contains", "contains_any", "regex", "semantic"]
@@ -128,34 +157,31 @@ class Action(BaseModel):
 
     action: ActionType
 
-    # send_text / click_quick_reply
     value: str | None = None
     label: str | None = None
 
-    # wait_message assertions
     contains: str | None = None
     contains_any: list[str] | None = None
     regex: str | None = None
     assertion_mode: AssertionMode = "contains"
-    expected_intent: str | None = None       # used only in semantic mode
+    expected_intent: str | None = None
 
-    # timing + misc
     timeout_s: float = 10.0
     screenshot_name: str | None = None
 
 
 class TestCase(BaseModel):
-    """One end-to-end scenario, e.g. 'Language selection via English quick reply'."""
+    """One end-to-end scenario."""
 
-    id: str                                  # TC-001, TC-quickreply-lang-001, etc
+    id: str
     scenario: str
-    journey: str                             # name of the journey being exercised
+    journey: str
     tags: list[str] = Field(default_factory=list)
     steps: list[Action]
 
 
 class TestPlan(BaseModel):
-    """Top-level test plan — what the CLI emits and the runner consumes."""
+    """Top-level test plan."""
 
     bot_id: str
     version: str = "1"

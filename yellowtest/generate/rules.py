@@ -131,46 +131,185 @@ def _entry_utterance(graph: BotGraph, journey: Journey) -> str | None:
     return None
 
 
+def _looks_like_user_text(text: str) -> bool:
+    """
+    Heuristic: user-facing bot text has whitespace or punctuation, and is
+    longer than a typical variable key. Rejects strings like
+    'UC9ie3vDhblgqdOZZGQp7' that are clearly internal IDs.
+    """
+    if not text:
+        return False
+    if len(text) < 8:
+        return False
+    if " " in text or any(p in text for p in (".", ",", "?", "!", ":", ";", "\n")):
+        return True
+    return False
+
+
 # =========================================================================
 # Category 1: Smoke tests
 # =========================================================================
 
 
+# Language buttons the welcome flow commonly uses.
+_LANGUAGE_BUTTON_HINTS = ("english", "thai")
+
+
 def _smoke_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
-    """One test that exercises the bot's default entry path."""
+    """
+    Produce one smoke test that exercises the bot's entry path.
+
+    Strategy:
+      1. If the default journey's welcome flow exposes language quick replies
+         (e.g. English / Thai), generate a quick-reply-driven smoke:
+             open -> wait for greeting -> click 'English' -> assert any reply
+         This matches bots like DHL Thailand that start with a launcher +
+         language prompt, where typing 'hi' is not the intended interaction.
+
+      2. Otherwise fall back to the generic text-driven smoke:
+             open -> send_text('hi') -> assert greeting
+    """
     default = graph.default_journey
     if not default:
         return []
 
-    # Grab first user-visible message from the welcome journey to assert on.
-    welcome_assertion: str | None = None
-    for slug in default.step_slugs:
-        step = graph.step(slug)
-        if step and step.type == "text":
-            msg = _first_non_empty_message(step)
-            if msg:
-                welcome_assertion = msg
-                break
+    language_step = _find_welcome_language_qr(graph, default)
 
-    steps: list[Action] = [Action(action="send_text", value="hi")]
-    if welcome_assertion:
+    if language_step is not None:
+        return [_build_quick_reply_smoke(graph, default, language_step, c)]
+
+    return [_build_text_smoke(graph, default, c)]
+
+
+def _find_welcome_language_qr(graph: BotGraph, journey: Journey) -> Step | None:
+    """
+    Look through the default journey's steps for a quickReplies step whose
+    options include a language-selection button (English / Thai / etc).
+    Returns the first such step, or None if the bot doesn't start this way.
+    """
+    for slug in journey.step_slugs:
+        step = graph.step(slug)
+        if step is None or step.type != "quickReplies":
+            continue
+        if not step.quick_replies:
+            continue
+        titles_lower = [opt.title.lower() for opt in step.quick_replies]
+        if any(any(hint in t for hint in _LANGUAGE_BUTTON_HINTS) for t in titles_lower):
+            return step
+    return None
+
+
+def _build_quick_reply_smoke(
+    graph: BotGraph, journey: Journey, language_step: Step, c: _IdCounter
+) -> TestCase:
+    """Smoke for a bot whose welcome flow is greeting + language quick replies."""
+    english_option = next(
+        (
+            opt
+            for opt in language_step.quick_replies
+            if "english" in opt.title.lower()
+        ),
+        language_step.quick_replies[0],
+    )
+
+    greeting_snippet = _first_welcome_snippet(graph, journey)
+
+    steps: list[Action] = []
+
+    if greeting_snippet:
         steps.append(
             Action(
                 action="wait_message",
-                contains=welcome_assertion[:40],  # partial match — tolerates variable interpolation
+                contains=greeting_snippet,
+                assertion_mode="contains",
+                timeout_s=30.0,
+            )
+        )
+    else:
+        steps.append(
+            Action(
+                action="wait_message",
+                assertion_mode="semantic",
+                expected_intent="Bot greets the user on load",
+                timeout_s=30.0,
+            )
+        )
+
+    steps.append(
+        Action(
+            action="click_quick_reply",
+            label=english_option.title,
+            timeout_s=15.0,
+        )
+    )
+
+    steps.append(
+        Action(
+            action="wait_message",
+            assertion_mode="semantic",
+            expected_intent="Bot responds after language selection",
+            timeout_s=30.0,
+        )
+    )
+
+    return TestCase(
+        id=c.next("smoke"),
+        scenario=f"Welcome -> select '{english_option.title}'",
+        journey=journey.name,
+        tags=["smoke", "onboarding", "language"],
+        steps=steps,
+    )
+
+
+def _build_text_smoke(graph: BotGraph, journey: Journey, c: _IdCounter) -> TestCase:
+    """
+    Smoke for a bot without language quick replies on start.
+    Falls back to the legacy 'send hi, expect greeting' pattern.
+    """
+    greeting_snippet = _first_welcome_snippet(graph, journey)
+
+    steps: list[Action] = [Action(action="send_text", value="hi")]
+    if greeting_snippet:
+        steps.append(
+            Action(
+                action="wait_message",
+                contains=greeting_snippet,
                 assertion_mode="contains",
                 timeout_s=15.0,
             )
         )
-    return [
-        TestCase(
-            id=c.next("smoke"),
-            scenario="Bot greets on 'hi'",
-            journey=default.name,
-            tags=["smoke", "onboarding"],
-            steps=steps,
+    else:
+        steps.append(
+            Action(
+                action="wait_message",
+                assertion_mode="semantic",
+                expected_intent="Bot greets the user",
+                timeout_s=15.0,
+            )
         )
-    ]
+    return TestCase(
+        id=c.next("smoke"),
+        scenario="Bot greets on 'hi'",
+        journey=journey.name,
+        tags=["smoke", "onboarding"],
+        steps=steps,
+    )
+
+
+def _first_welcome_snippet(graph: BotGraph, journey: Journey) -> str | None:
+    """
+    Return a short, non-templatey prefix of the first user-visible welcome
+    message in the journey, or None if we can't find one.
+    """
+    for slug in journey.step_slugs:
+        step = graph.step(slug)
+        if step is None or step.type != "text":
+            continue
+        for msg in step.messages:
+            snippet = msg.strip()
+            if _looks_like_user_text(snippet):
+                return snippet[:40]
+    return None
 
 
 # =========================================================================
@@ -181,7 +320,6 @@ def _smoke_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
 def _intent_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
     out: list[TestCase] = []
     for intent in graph.intents:
-        # Find the journey the intent triggers
         target_journey: Journey | None = None
         for _slug, workflow_name in intent.attached_workflows.items():
             target_journey = graph.journey_by_name(workflow_name)
@@ -191,7 +329,6 @@ def _intent_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
             log.debug("intent '%s' has no resolvable target journey", intent.name)
             continue
 
-        # What does the target journey show first? Use for assertion.
         expected: str | None = None
         for slug in target_journey.step_slugs:
             step = graph.step(slug)
@@ -223,6 +360,7 @@ def _intent_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
             )
     return out
 
+
 # =========================================================================
 # Category 2b: LLM-paraphrased intent tests
 # =========================================================================
@@ -235,14 +373,10 @@ def _augmented_intent_tests(
     For each intent with a resolvable target journey, ask the LLM to generate
     `n_per_intent` paraphrases of the seed utterances and emit one test case
     per paraphrase.
-
-    Uses the same assertion as the deterministic intent tests — we're just
-    testing whether the NLU classifies the paraphrase as the same intent.
     """
     out: list[TestCase] = []
 
     for intent in graph.intents:
-        # Only augment intents that have a working workflow hook
         target_journey: Journey | None = None
         for _slug, workflow_name in intent.attached_workflows.items():
             target_journey = graph.journey_by_name(workflow_name)
@@ -260,7 +394,6 @@ def _augmented_intent_tests(
             log.debug("no paraphrases generated for intent '%s'", intent.name)
             continue
 
-        # Same expected-message pattern as _intent_tests
         expected: str | None = None
         for slug in target_journey.step_slugs:
             step = graph.step(slug)
@@ -300,6 +433,7 @@ def _augmented_intent_tests(
             )
     return out
 
+
 # =========================================================================
 # Category 3: Quick reply tests — one case per option
 # =========================================================================
@@ -316,7 +450,6 @@ def _quickreply_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
             continue
 
         entry_utterance = _entry_utterance(graph, journey)
-        # What does the bot show after clicking? Look at step.next
         next_step = graph.step(step.next) if step.next else None
         next_message = (
             _first_non_empty_message(next_step) if next_step else None
@@ -325,11 +458,9 @@ def _quickreply_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
         for option in step.quick_replies:
             steps: list[Action] = []
 
-            # Seed the conversation if we know how
             if entry_utterance:
                 steps.append(Action(action="send_text", value=entry_utterance))
 
-            # Wait for the quick-reply prompt to appear
             if step.quick_replies_title:
                 steps.append(
                     Action(
@@ -340,7 +471,6 @@ def _quickreply_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
                     )
                 )
 
-            # Click the option under test
             steps.append(
                 Action(
                     action="click_quick_reply",
@@ -349,7 +479,6 @@ def _quickreply_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
                 )
             )
 
-            # Verify we transitioned
             if next_message:
                 steps.append(
                     Action(
@@ -380,7 +509,7 @@ def _quickreply_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
 _HAPPY_INPUTS: dict[str, str] = {
     "name_step": "Test User",
     "email_step": "test@example.com",
-    "phone_step": "+66812345678",  # Thai format, matches the DHL bot region
+    "phone_step": "+66812345678",
 }
 
 
@@ -432,8 +561,7 @@ def _input_step_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
 def _text_message_tests(graph: BotGraph, c: _IdCounter) -> list[TestCase]:
     """
     For each text step in a journey reachable via an intent, emit a case
-    that triggers the journey and asserts the message shows up. Only the
-    first text step per journey is checked (deeper steps are transitive).
+    that triggers the journey and asserts the message shows up.
     """
     out: list[TestCase] = []
     seen_journeys: set[str] = set()
