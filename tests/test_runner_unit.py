@@ -10,7 +10,7 @@ from yellowtest.run.actions import Runner
 
 
 def _fake_runner() -> Runner:
-    r = Runner.__new__(Runner)  # bypass __init__, no real page
+    r = Runner.__new__(Runner)
     r.page = MagicMock()
     r.bot_url = "https://example"
     r.messenger = MagicMock()
@@ -65,3 +65,10 @@ def test_describe_expectation_is_diagnostic() -> None:
     desc = r._describe_expectation(a)
     assert "contains" in desc
     assert "hello" in desc
+
+
+def test_handlers_dispatch_table_has_reset() -> None:
+    assert "reset_conversation" in Runner._handlers
+    assert "send_text" in Runner._handlers
+    assert "click_quick_reply" in Runner._handlers
+    assert "wait_message" in Runner._handlers

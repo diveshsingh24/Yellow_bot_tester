@@ -1,15 +1,5 @@
 """
 Action executor — translates YAML plan actions into Playwright calls.
-
-Runner is the main entry point:
-
-    runner = Runner(page, bot_url)
-    runner.open()
-    for action in test_case.steps:
-        runner.execute(action)
-
-Each action type from the plan has a corresponding private method. Errors
-bubble up as pytest-visible assertion failures with diagnostic messages.
 """
 from __future__ import annotations
 
@@ -39,20 +29,50 @@ class Runner:
         self.messenger = Messenger(page=page)
         self._bot_message_baseline: int = 0
 
+        # Used when Yellow.ai reopens in an existing session with only "Home".
+        self._skip_next_bootstrap_input: bool = False
+        self._skip_next_wait_message: bool = False
+
     def open(self) -> None:
-        """Navigate to the bot and prepare for test actions."""
-        log.debug("opening bot: %s", self.bot_url)
+        """Navigate to the bot and prepare for test actions.
+
+        Yellow.ai may persist conversation state even after storage/cookie
+        clearing. The runner therefore also handles already-progressed sessions
+        at click time by using Home as a recovery point.
+        """
+        log.debug("opening bot fresh: %s", self.bot_url)
+
+        self._clear_browser_state()
 
         self.messenger.open(self.bot_url)
-
-        # Yellow.ai liveBot pages sometimes show a preview/share page first.
-        # The actual chat widget opens only after clicking the bot launcher card.
         self._try_open_preview_launcher()
 
-        # Baseline stays at 0 so the first wait_message can assert on the
-        # greeting messages that appeared during page/widget load.
         self._bot_message_baseline = 0
+        self._skip_next_bootstrap_input = False
+        self._skip_next_wait_message = False
         log.debug("bot opened, baseline=0")
+
+    def _clear_browser_state(self) -> None:
+        """Clear browser state so each test tries to start from a fresh bot conversation."""
+        try:
+            self.page.context.clear_cookies()
+        except Exception:
+            pass
+
+        try:
+            self.page.goto("about:blank", wait_until="domcontentloaded", timeout=10000)
+        except Exception:
+            pass
+
+        try:
+            self.page.add_init_script(
+                """
+                try { window.localStorage.clear(); } catch (e) {}
+                try { window.sessionStorage.clear(); } catch (e) {}
+                """
+            )
+        except Exception:
+            pass
 
     # ---- dispatch -------------------------------------------------------
 
@@ -68,59 +88,108 @@ class Runner:
 
     # ---- individual actions ---------------------------------------------
 
+    def _reset_conversation(self, action: Action) -> None:
+        """Reset conversation before a test case."""
+        log.debug("resetting conversation")
+        self.open()
+
     def _send_text(self, action: Action) -> None:
         """Send text into the bot message input."""
         if action.value is None:
             raise RunnerError("send_text requires 'value'")
+
+        # If Yellow.ai reopened directly at Home/main menu, the generated
+        # deep-walker bootstrap still contains a placeholder name input.
+        # Skip that one synthetic bootstrap input.
+        if self._skip_next_bootstrap_input and action.value.strip().lower() in {
+            "test",
+            "test user",
+        }:
+            log.debug("skipping bootstrap input because session is already past onboarding")
+            self._skip_next_bootstrap_input = False
+            self._skip_next_wait_message = True
+            return
 
         input_box = self.messenger.text_input()
 
         try:
             input_box.wait_for(state="visible", timeout=int(action.timeout_s * 1000))
         except PlaywrightTimeoutError as e:
+            visible = self._debug_visible_state()
             raise RunnerError(
                 "Text input was not visible. This bot may currently be showing "
-                "quick replies/buttons instead of allowing free-text input."
+                "quick replies/buttons instead of allowing free-text input.\n"
+                f"{visible}"
             ) from e
+
+        # Any wait_message after this send should wait for messages produced
+        # after this user action, not stale messages already on screen.
+        self._bot_message_baseline = self._current_bot_message_count()
 
         input_box.fill(action.value)
 
-        # Prefer the messenger send button. Fall back to Enter if the button selector fails.
         try:
             self.messenger.send_button().click(timeout=3000)
         except Exception:
             input_box.press("Enter")
 
     def _click_quick_reply(self, action: Action) -> None:
-        """Click a quick-reply button by label."""
+        """Click a quick-reply/menu button by label."""
         label = action.label or action.value
         if not label:
             raise RunnerError("click_quick_reply requires 'label' or 'value'")
 
-        button = self.messenger.quick_reply_by_label(label)
-
         try:
-            button.first.wait_for(
-                state="visible",
-                timeout=int(action.timeout_s * 1000),
-            )
-        except PlaywrightTimeoutError as e:
-            available = self._list_available_quick_replies()
-            raise RunnerError(
-                f"quick reply {label!r} not visible within {action.timeout_s}s. "
-                f"Available quick replies: {available}"
-            ) from e
+            self._click_label(label, timeout_s=action.timeout_s)
+            return
+        except PlaywrightTimeoutError:
+            pass
 
-        button.first.click()
+        # Recovery 1:
+        # Deep walker path starts with English, but Yellow.ai reopened in an
+        # already-progressed session showing only Home. Treat Home as "already
+        # past language/onboarding", click it, and skip the synthetic name input.
+        if _is_english_label(label) and self._button_visible("Home", timeout_s=2):
+            log.debug("English not visible; using Home recovery for existing Yellow.ai session")
+            self._click_label("Home", timeout_s=5)
+            self.page.wait_for_timeout(3000)
+
+            self._skip_next_wait_message = True
+            self._skip_next_bootstrap_input = True
+            return
+
+        # Recovery 2:
+        # If any target quick reply is missing but Home is visible, click Home,
+        # wait for the main menu, then retry the target once.
+        if label.strip().lower() != "home" and self._button_visible("Home", timeout_s=2):
+            log.debug("target %r not visible; clicking Home then retrying", label)
+            self._click_label("Home", timeout_s=5)
+            self.page.wait_for_timeout(3000)
+
+            try:
+                self._click_label(label, timeout_s=10)
+                return
+            except PlaywrightTimeoutError:
+                pass
+
+        available = self._list_available_quick_replies()
+        raise RunnerError(
+            f"quick reply {label!r} not visible within {action.timeout_s}s. "
+            f"Available quick replies: {available}\n"
+            f"{self._debug_visible_state()}"
+        )
 
     def _wait_message(self, action: Action) -> None:
         """
         Wait for a bot message beyond the current baseline that satisfies
         the requested assertion.
         """
-        timeout_ms = int(action.timeout_s * 1000)
+        if self._skip_next_wait_message:
+            log.debug("skipping wait_message after recovered/no-op bootstrap action")
+            self._skip_next_wait_message = False
+            return
 
-        # Give the bot a moment to finish typing if a typing indicator is visible.
+        timeout_ms = int(action.timeout_s * 1000)
         self._wait_for_typing_done(timeout_ms)
 
         bot_msgs = self.messenger.bot_messages()
@@ -153,6 +222,12 @@ class Runner:
 
                     if self._any_matches(new_texts, action):
                         self._bot_message_baseline = total
+
+                        # Yellow.ai often sends multiple bot messages in a burst.
+                        # Without settling, the runner can send the next input too early
+                        # while the bot is still printing onboarding/name prompts.
+                        self._wait_for_message_stream_to_settle(bot_msgs)
+                        self._bot_message_baseline = self._current_bot_message_count()
                         return
 
             time.sleep(0.25)
@@ -161,7 +236,8 @@ class Runner:
             raise RunnerError(
                 f"bot did not send a new message within {action.timeout_s}s "
                 f"(baseline={self._bot_message_baseline}, final_count={last_total}, "
-                f"expected: {self._describe_expectation(action)})"
+                f"expected: {self._describe_expectation(action)})\n"
+                f"{self._debug_visible_state()}"
             )
 
         raise RunnerError(
@@ -169,6 +245,8 @@ class Runner:
             f"baseline={self._bot_message_baseline}, final_count={last_total}\n"
             f"New message(s) seen:\n"
             + "\n".join(f"  - {text[:300]}" for text in last_new_texts)
+            + "\n"
+            + self._debug_visible_state()
         )
 
     def _wait_typing_done(self, action: Action) -> None:
@@ -186,24 +264,69 @@ class Runner:
 
     # ---- internals ------------------------------------------------------
 
+    def _current_bot_message_count(self) -> int:
+        """Best-effort current bot message count."""
+        try:
+            return self.messenger.bot_messages().count()
+        except Exception:
+            return 0
+
+    def _wait_for_message_stream_to_settle(
+        self,
+        bot_msgs,
+        *,
+        settle_s: float = 1.5,
+        max_s: float = 6.0,
+    ) -> None:
+        """
+        Wait until bot message count stops changing briefly.
+
+        This prevents the runner from sending the next input while Yellow.ai
+        is still rendering a multi-message response burst.
+        """
+        deadline = time.monotonic() + max_s
+        last_count = -1
+        stable_since: float | None = None
+
+        while time.monotonic() < deadline:
+            try:
+                current = bot_msgs.count()
+            except Exception:
+                return
+
+            if current != last_count:
+                last_count = current
+                stable_since = time.monotonic()
+            elif stable_since is not None and (time.monotonic() - stable_since) >= settle_s:
+                return
+
+            time.sleep(0.25)
+
+    def _click_label(self, label: str, timeout_s: float) -> None:
+        button = self.messenger.quick_reply_by_label(label).first
+        button.wait_for(state="visible", timeout=int(timeout_s * 1000))
+
+        # Any wait_message after this click should wait for messages produced
+        # after this user action, not stale messages already on screen.
+        self._bot_message_baseline = self._current_bot_message_count()
+
+        button.click(timeout=int(timeout_s * 1000))
+
+    def _button_visible(self, label: str, timeout_s: float = 1) -> bool:
+        try:
+            self.messenger.quick_reply_by_label(label).first.wait_for(
+                state="visible",
+                timeout=int(timeout_s * 1000),
+            )
+            return True
+        except Exception:
+            return False
+
     def _try_open_preview_launcher(self) -> None:
         """
         Some Yellow.ai liveBot URLs render a preview/share page first.
         This tries to click the bot launcher/card if it is visible.
         """
-        # If the chat already has messages or quick replies, do nothing.
-        try:
-            if self.messenger.bot_messages().count() > 0:
-                return
-        except Exception:
-            pass
-
-        try:
-            if self.messenger.quick_reply_buttons().count() > 0:
-                return
-        except Exception:
-            pass
-
         launcher_candidates = [
             "button:has-text('DHL Thailand - Cloud bot')",
             "button:has-text('Virtual Assistant for DHL Thailand')",
@@ -219,6 +342,24 @@ class Runner:
                     return
             except Exception:
                 continue
+
+        # Generic fallback for other bots:
+        try:
+            buttons = self.page.locator("button")
+            count = buttons.count()
+
+            for i in range(count - 1, -1, -1):
+                try:
+                    btn = buttons.nth(i)
+                    text = (btn.inner_text(timeout=500) or "").strip()
+                    if btn.is_visible() and "DHL Thailand" in text:
+                        btn.click(timeout=3000)
+                        self.page.wait_for_timeout(5000)
+                        return
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
     def _wait_for_typing_done(self, timeout_ms: int) -> None:
         """Wait for typing indicator to hide, but do not fail if it is absent."""
@@ -255,11 +396,8 @@ class Runner:
             return any(pattern.search(text) for text in texts)
 
         if mode == "semantic":
-            # Semantic judgment can happen later in the analyze stage.
-            # For the live runner, any bot reply is enough.
             return bool(texts)
 
-        # If no specific assertion content is provided, accept any new bot reply.
         return bool(texts)
 
     def _describe_expectation(self, action: Action) -> str:
@@ -289,9 +427,14 @@ class Runner:
 
             for i in range(count):
                 try:
-                    text = buttons.nth(i).inner_text(timeout=1000).strip()
-                    if text:
-                        out.append(text)
+                    btn = buttons.nth(i)
+                    if not btn.is_visible():
+                        continue
+                    text = btn.inner_text(timeout=1000).strip()
+                    aria = btn.get_attribute("aria-label") or ""
+                    label = text or aria
+                    if label:
+                        out.append(label)
                 except Exception:
                     continue
 
@@ -299,8 +442,26 @@ class Runner:
         except Exception:
             return ["<unable to list>"]
 
-    # Dispatch table — one line per action type.
+    def _debug_visible_state(self) -> str:
+        """Return useful visible state for debugging failures."""
+        try:
+            visible_text = self.messenger.visible_text()
+        except Exception:
+            visible_text = ""
+
+        try:
+            buttons = self._list_available_quick_replies()
+        except Exception:
+            buttons = ["<unable to list>"]
+
+        return (
+            "Visible state debug:\n"
+            f"Available quick replies/buttons: {buttons}\n"
+            f"Visible iframe text:\n{visible_text[:1500]}"
+        )
+
     _handlers: dict[str, Any] = {
+        "reset_conversation": _reset_conversation,
         "send_text": _send_text,
         "click_quick_reply": _click_quick_reply,
         "wait_message": _wait_message,
@@ -308,3 +469,7 @@ class Runner:
         "screenshot": _screenshot,
         "upload_file": _upload_file,
     }
+
+
+def _is_english_label(label: str) -> bool:
+    return "english" in label.lower()
