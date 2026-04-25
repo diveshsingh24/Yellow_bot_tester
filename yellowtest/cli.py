@@ -104,11 +104,44 @@ def generate(
 def run(
     plan: Annotated[Path, typer.Option("--plan", "-p", exists=True)],
     bot_url: Annotated[str, typer.Option("--bot-url", "-u")],
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", min=1, max=16, help="Parallel workers."),
+    ] = 4,
+    retries: Annotated[
+        int, typer.Option("--retries", min=0, max=5, help="Retries per failing test.")
+    ] = 2,
+    headed: Annotated[
+        bool, typer.Option("--headed/--headless", help="Show the browser window.")
+    ] = False,
+    tag: Annotated[
+        str | None,
+        typer.Option("--tag", "-t", help="Run only cases containing this tag."),
+    ] = None,
 ) -> None:
-    """Run a YAML plan against a live bot URL. (Not yet implemented.)"""
-    _ = (plan, bot_url)
-    console.print("[yellow]run command is not implemented yet[/]")
-    raise typer.Exit(code=1)
+    """Run a YAML plan against a live bot URL."""
+    import subprocess
+    import sys
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "yellowtest/run/test_runner.py",
+        "-v",
+        f"--plan={plan}",
+        f"--bot-url={bot_url}",
+        f"-n={workers}",
+        f"--reruns={retries}",
+    ]
+    if headed:
+        cmd.append("--headed")
+    if tag:
+        cmd.extend(["-k", tag])
+
+    console.print(f"[bold]Running[/] plan [cyan]{plan}[/] against [cyan]{bot_url}[/]")
+    exit_code = subprocess.call(cmd)
+    raise typer.Exit(code=exit_code)
 
 
 @app.command()
