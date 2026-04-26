@@ -14,6 +14,7 @@ export default function Home() {
   const [botJson, setBotJson] = useState<File | null>(null);
   const [limit, setLimit] = useState(30);
   const [maxSteps, setMaxSteps] = useState(18);
+  const [enhanceWithAi, setEnhanceWithAi] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [result, setResult] = useState<RunResult | null>(null);
   const [error, setError] = useState("");
@@ -41,6 +42,7 @@ export default function Home() {
       formData.append("bot_url", botUrl);
       formData.append("limit", String(limit));
       formData.append("max_steps", String(maxSteps));
+      formData.append("enhance_with_ai", String(enhanceWithAi));
       formData.append("bot_json", botJson);
 
       const response = await fetch(`${apiBase}/runs`, {
@@ -138,6 +140,24 @@ export default function Home() {
                 />
               </label>
             </div>
+
+            
+            <label className="flex items-center gap-3 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3">
+              <input
+                type="checkbox"
+                checked={enhanceWithAi}
+                onChange={(event) => setEnhanceWithAi(event.target.checked)}
+                className="h-5 w-5 accent-cyan-400"
+              />
+              <span>
+                <span className="block font-semibold text-slate-200">
+                  Enhance report with AI
+                </span>
+                <span className="text-sm text-slate-400">
+                  Uses Gemini to add AI Summary and QA recommendations.
+                </span>
+              </span>
+            </label>
 
             {error && (
               <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-red-200">
